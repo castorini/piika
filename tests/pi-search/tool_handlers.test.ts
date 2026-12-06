@@ -276,7 +276,7 @@ function fakeRerankClient(
         docids: docids(candidates.map((c) => c.docid)),
         selection,
         usage: { promptTokens: 10, completionTokens: 2, calls: 2 },
-        contextFields: ["global_query", "reasoning"],
+        extraFields: ["global_query", "reasoning"],
         depth: candidates.length,
         failed: false,
         elapsedMs: 1,

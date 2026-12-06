@@ -323,7 +323,7 @@ async function rerankDirectSearchHits(
       failed: outcome.failed,
       ...(outcome.selection ? { selection: true, selected: hits.length } : {}),
       depth: outcome.depth,
-      contextFields: outcome.contextFields,
+      extraFields: outcome.extraFields,
       elapsedMs: Number(outcome.elapsedMs.toFixed(1)),
       usage: outcome.usage,
     },

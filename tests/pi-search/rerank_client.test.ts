@@ -5,7 +5,7 @@ import test from "node:test";
 import {
   PiSearchRerankError,
   RerankWorkerClient,
-  selectContextFields,
+  selectExtraFields,
 } from "../../src/pi-search/rerank/client";
 
 async function withWorker(
@@ -38,17 +38,21 @@ const CANDIDATES = [
   { docid: "c", text: "charlie" },
 ];
 
-void test("sends context fields and applies the returned order", async () => {
+void test("sends the allowed extra fields and applies the returned order", async () => {
   await withWorker(
     () => ({
       payload: {
         docids: ["c", "a"],
         usage: { prompt_tokens: 900, calls: 1 },
-        context_fields: ["global_query"],
+        extra_fields: ["global_query", "reasoning"],
       },
     }),
     async (url, seen) => {
-      const client = new RerankWorkerClient({ workerUrl: url, contextMode: "full", depth: 100 });
+      const client = new RerankWorkerClient({
+        workerUrl: url,
+        extraFields: ["global_query", "reasoning"],
+        depth: 100,
+      });
       const out = await client.rerank("q1", "the query", CANDIDATES, 2, {
         globalQuery: "G",
         reasoning: "R",
@@ -56,6 +60,7 @@ void test("sends context fields and applies the returned order", async () => {
       assert.deepEqual(out.docids, ["c", "a"]);
       assert.equal(out.failed, false);
       assert.equal(out.usage.promptTokens, 900);
+      assert.deepEqual(out.extraFields, ["global_query", "reasoning"]);
       assert.deepEqual(seen().extra_fields, { global_query: "G", reasoning: "R" });
       assert.equal(seen().top_k, 2);
     },
@@ -100,24 +105,39 @@ void test("an unreachable worker aborts the query instead of continuing on first
   );
 });
 
-void test("never sends more context than the mode allows", () => {
+void test("never sends more extra fields than the run allows", () => {
   const both = { globalQuery: "G", reasoning: "R" };
-  assert.deepEqual(selectContextFields("none", both), {});
-  assert.deepEqual(selectContextFields("global_query", both), { global_query: "G" });
-  assert.deepEqual(selectContextFields("reasoning", both), { reasoning: "R" });
-  assert.deepEqual(selectContextFields("full", both), { global_query: "G", reasoning: "R" });
+  assert.deepEqual(selectExtraFields([], both), {});
+  assert.deepEqual(selectExtraFields(["global_query"], both), { global_query: "G" });
+  assert.deepEqual(selectExtraFields(["reasoning"], both), { reasoning: "R" });
+  assert.deepEqual(selectExtraFields(["global_query", "reasoning"], both), {
+    global_query: "G",
+    reasoning: "R",
+  });
+});
+
+void test("an unconfigured client sends no extra fields", async () => {
+  await withWorker(
+    () => ({ payload: { docids: ["a"], usage: {} } }),
+    async (url, seen) => {
+      const client = new RerankWorkerClient({ workerUrl: url });
+      await client.rerank("q1", "q", CANDIDATES, 1, { globalQuery: "G", reasoning: "R" });
+      assert.deepEqual(seen().extra_fields, {});
+    },
+  );
 });
 
 void test("degrades per call when the agent produced no trace", () => {
   assert.deepEqual(
-    selectContextFields("full", { globalQuery: "G" }),
+    selectExtraFields(["global_query", "reasoning"], { globalQuery: "G" }),
     { global_query: "G" },
     "an absent field is omitted, not sent empty",
   );
-  assert.deepEqual(selectContextFields("full", { globalQuery: "G", reasoning: "   " }), {
-    global_query: "G",
-  });
-  assert.deepEqual(selectContextFields("full", {}), {});
+  assert.deepEqual(
+    selectExtraFields(["global_query", "reasoning"], { globalQuery: "G", reasoning: "   " }),
+    { global_query: "G" },
+  );
+  assert.deepEqual(selectExtraFields(["global_query", "reasoning"], {}), {});
 });
 
 void test("depth caps what is sent to the worker", async () => {

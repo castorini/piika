@@ -133,8 +133,8 @@ function parseArgs(argv: string[]): Args {
         break;
       case "--rerankWorkerUrl":
       case "--rerank-worker-url":
-      case "--rerankContextMode":
-      case "--rerank-context-mode":
+      case "--rerankExtraField":
+      case "--rerank-extra-field":
       case "--rerankDepth":
       case "--rerank-depth":
       case "--rerankMaxTraceChars":
@@ -149,7 +149,10 @@ function parseArgs(argv: string[]): Args {
         const flag = arg
           .slice(2)
           .replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase()) as RerankCliFlag;
-        args.rerankFlags = { ...args.rerankFlags, [flag]: next };
+        args.rerankFlags = {
+          ...args.rerankFlags,
+          [flag]: [...(args.rerankFlags?.[flag] ?? []), next],
+        };
         index += 1;
         break;
       }
@@ -197,7 +200,8 @@ Options:
   --supplied-doc-bundle <path>   JSONL bundle of supplied documents grouped per query
   --rerank-worker-url <url>      Rerank search results through a rank_llm worker (off when unset;
                                  needs --tool-interface pyserini-rest-2tool; see docs/reranking.md)
-  --rerank-context-mode <mode>   none | global_query | reasoning | full (default: none)
+  --rerank-extra-field <name>    Context the reranker may receive: global_query or reasoning;
+                                 repeat for both (default: none, the query alone)
   --rerank-depth <n>             First-stage candidates handed to the reranker (default: 100)
   --rerank-max-trace-chars <n>   Characters of reasoning trace forwarded, head kept (default: 2048)
   --rerank-timeout-ms <ms>       Per-attempt worker timeout (default: 300000)

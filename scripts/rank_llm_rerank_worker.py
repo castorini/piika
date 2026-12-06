@@ -2,7 +2,7 @@
 
 piika's search tool runs in Node, and rank_llm is a Python package, so something
 has to bridge the two. This is that bridge and nothing more: it builds rank_llm
-coordinators (one per context mode, lazily), holds them for the process
+coordinators (one per prompt template, lazily), holds them for the process
 lifetime, and answers rerank requests. All prompt construction, scoring and
 permutation logic stays in rank_llm; the model is served by vLLM.
 
@@ -22,10 +22,13 @@ of its own machinery as possible. Every rank_llm setting is a flag (--help).
 
 Then run piika with --rerank-worker-url http://127.0.0.1:8200 (docs/reranking.md).
 
-Context modes (global_query, reasoning, full) need a rank_llm build whose
-Query carries extra named values (Query.extra_fields) and whose prompt templates
-can render them; pass one template per mode (--template-<mode>). The no-context
-mode works with the stock pointwise template.
+Agent context reaches rank_llm as Query.extra_fields, and a prompt template
+declares the names it renders under its own `extra_fields` key. --template is
+repeatable: each request goes to the template whose declared names are exactly
+the non-empty fields it carries (after --field-map), and a request without any
+to a template that declares none (rank_llm's stock template when none is
+given). Templates that declare fields need a rank_llm whose Query has
+extra_fields.
 
 Selector templates (rank_llm's `subset_selection: true`, e.g. RubricRanker)
 select documents instead of ranking every candidate, and rank_llm returns only
@@ -45,37 +48,41 @@ import time
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import yaml  # a rank_llm dependency; read here only for a template's `extra_fields`
 from rank_llm.data import Candidate, Query, Request
 from rank_llm.rerank import Reranker
 
 logger = logging.getLogger("rerank_worker")
 
 # Context reaches a template through Query.extra_fields, which rank_llm releases
-# before it lack. Without it only the no-context mode works.
+# before it lack. Without it only requests without context work.
 QUERY_TAKES_EXTRA_FIELDS = "extra_fields" in {f.name for f in dataclasses.fields(Query)}
 
-def context_mode_for(fields: dict) -> str:
-    """Which context mode a request's fields correspond to.
 
-    The reranker prompts state which context fields are present, and the model
-    was trained on prompts where that claim is true. So the template has to be
-    chosen per request from the fields actually supplied, not fixed at startup:
-    an M3 template rendering an empty reasoning marker is a prompt shape the
-    model never saw.
-    """
-    has_global = bool(str(fields.get("global_query") or "").strip())
-    has_reasoning = bool(str(fields.get("reasoning") or "").strip())
-    if has_global and has_reasoning:
-        return "full"
-    if has_global:
-        return "global_query"
-    if has_reasoning:
-        return "reasoning"
-    return "none"
+def declared_extra_fields(template: str) -> frozenset[str]:
+    """The names a rank_llm prompt template declares under `extra_fields` (rank_llm
+    validates them itself when it builds the coordinator)."""
+    with open(template) as f:
+        data = yaml.safe_load(f) or {}
+    declared = data.get("extra_fields") or []
+    if isinstance(declared, str) or not isinstance(declared, (list, tuple)):
+        raise ValueError(f"{template}: `extra_fields` must be a list of names, got {declared!r}")
+    return frozenset(declared)
+
+
+def templates_by_fields(paths: list[str]) -> dict[frozenset[str], str]:
+    """--template paths keyed by the extra fields each declares, which must differ."""
+    by_fields: dict[frozenset[str], str] = {}
+    for path in paths:
+        names = declared_extra_fields(path)
+        if names in by_fields:
+            raise ValueError(f"{by_fields[names]} and {path} both declare extra_fields {sorted(names)}")
+        by_fields[names] = path
+    return by_fields
 
 
 def build_coordinator(args: argparse.Namespace, template: str | None):
-    """A rank_llm coordinator for one template; cached per mode by the caller."""
+    """A rank_llm coordinator for one template; cached per template by the caller."""
     common = dict(
         base_url=args.vllm_url,
         context_size=args.context_size,
@@ -120,29 +127,38 @@ def build_coordinator(args: argparse.Namespace, template: str | None):
 
 
 class RerankService:
-    def __init__(self, args: argparse.Namespace):
+    def __init__(self, args: argparse.Namespace, templates: dict[frozenset[str], str]):
         self.args = args
-        self.templates = dict(args.templates)
-        # One reranker per context mode. Construction is cheap relative to a run
+        self.templates = templates
+        # One reranker per template. Construction is cheap relative to a run
         # (a tokenizer and an HTTP client; the model lives in vLLM), and they are
-        # built lazily so a run that never sees a trace never builds that mode.
-        self.rerankers: dict[str, Reranker] = {}
+        # built lazily so a run that never sees a trace never builds that one.
+        self.rerankers: dict[frozenset[str], Reranker] = {}
         # rank_llm coordinators are not documented as thread-safe and the
         # listwise path keeps a semaphore bound to one event loop, so requests
         # are serialised here. Concurrency belongs in vLLM, which batches.
         self.lock = threading.Lock()
 
-    def reranker_for(self, mode: str) -> Reranker:
-        if mode not in self.rerankers:
-            template = self.templates.get(mode)
-            if template is None and mode != "none":
+    def reranker_for(self, names: frozenset[str]) -> Reranker:
+        """The reranker whose template declares exactly these extra fields.
+
+        The reranker prompts state which context fields are present, and the
+        model was trained on prompts where that claim is true. So the template is
+        chosen per request from the fields actually supplied, not fixed at
+        startup: a template rendering an empty reasoning marker is a prompt shape
+        the model never saw.
+        """
+        if names not in self.rerankers:
+            template = self.templates.get(names)
+            if template is None and names:
+                given = "; ".join(f"{path} {sorted(n)}" for n, path in self.templates.items()) or "none"
                 raise ValueError(
-                    f"No template configured for context mode {mode!r}. Pass "
-                    f"--template-{mode.replace('_', '-')} or stop sending that field."
+                    f"no --template declares extra_fields {sorted(names)} (templates given: {given}); "
+                    "pass one, or stop sending those fields"
                 )
-            logger.info("building reranker for context mode %s (template=%s)", mode, template)
-            self.rerankers[mode] = Reranker(build_coordinator(self.args, template))
-        return self.rerankers[mode]
+            logger.info("building reranker for extra_fields %s (template=%s)", sorted(names), template)
+            self.rerankers[names] = Reranker(build_coordinator(self.args, template))
+        return self.rerankers[names]
 
     def _cap_tokens(self, text, budget):
         if not budget or not text:
@@ -153,7 +169,7 @@ class RerankService:
         ids = self._tok.encode(str(text), add_special_tokens=False)
         return text if len(ids) <= budget else self._tok.decode(ids[:budget])
 
-    def _log_request(self, payload, mode, query_text, fields, request, result, top_k) -> None:
+    def _log_request(self, payload, names, query_text, fields, request, result, top_k) -> None:
         """One JSONL line per rerank request: what the model was asked, and what it said.
 
         rank_llm records one invocation per candidate in input order, so
@@ -168,8 +184,7 @@ class RerankService:
         rec = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "qid": payload.get("qid"),
-            "context_mode": mode,
-            "template": self.templates.get(mode) or "stock pointwise_vllm_template.yaml",
+            "template": self.templates.get(names) or "stock pointwise_vllm_template.yaml",
             "query": query_text,
             "extra_fields": fields,
             "depth": len(request.candidates),
@@ -213,8 +228,8 @@ class RerankService:
     _BODY_RE = re.compile(r"^\[(\d+)\] (.*)$", re.M)
     _VALID_RE = re.compile(r"\s*\[\d+\](?:\s*\[\d+\])*\s*")
 
-    def _setwise_check(self, mode: str, request, result) -> dict:
-        handler = self.reranker_for(mode)._model_coordinator._inference_handler
+    def _setwise_check(self, names: frozenset[str], request, result) -> dict:
+        handler = self.reranker_for(names)._model_coordinator._inference_handler
         expected = {
             handler._convert_doc_to_prompt_content(c.doc, self.args.max_passage_words) for c in request.candidates
         }
@@ -241,14 +256,13 @@ class RerankService:
             logger.warning("PASSAGES_CUT qid=%s: %d passage(s) differ from the uncut text", request.query.qid, cut)
         return {"windows": windows, "passages_cut": cut, "invalid_outputs": invalid}
 
-    def _log_setwise(self, payload, mode, query_text, fields, request, result, top_k, check) -> None:
+    def _log_setwise(self, payload, names, query_text, fields, request, result, top_k, check) -> None:
         """One JSONL line per rerank request for the setwise path: one entry per window (rank_llm records one
         invocation per window), the passage check, and the window prompts (first window or all)."""
         rec = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "qid": payload.get("qid"),
-            "context_mode": mode,
-            "template": self.templates.get(mode),
+            "template": self.templates.get(names),
             "query": query_text,
             "extra_fields": fields,
             "depth": len(request.candidates),
@@ -287,11 +301,11 @@ class RerankService:
         top_k = int(payload.get("top_k") or len(candidates))
         depth = min(int(payload.get("depth") or len(candidates)), len(candidates))
 
-        # The mode is decided on the canonical field names the harness sends;
-        # the rename only matters to the template (e.g. a template that calls
-        # the trace `query_intent`).
-        mode = context_mode_for(fields)
-        fields = {self.args.field_map.get(k, k): v for k, v in fields.items()}
+        # Fields go by the template's names (e.g. a template that calls the
+        # trace `query_intent`), and only fields with content count: the
+        # template is the one that declares exactly these names.
+        fields = {self.args.field_map.get(k, k): v for k, v in fields.items() if str(v or "").strip()}
+        names = frozenset(fields)
         # Per-field token budgets (head kept), e.g. the caps a context-aware
         # reranker was trained with. Applied after the rename so budgets are
         # keyed by the template's field names.
@@ -300,7 +314,7 @@ class RerankService:
             query_text = self._cap_tokens(query_text, self.args.field_max_tokens.get("query"))
         if fields and not QUERY_TAKES_EXTRA_FIELDS:
             raise RuntimeError(
-                f"the request carries context fields {sorted(fields)}, but the installed rank_llm's "
+                f"the request carries extra fields {sorted(fields)}, but the installed rank_llm's "
                 "Query has no `extra_fields`; install a rank_llm that has them"
             )
         request = Request(
@@ -320,7 +334,7 @@ class RerankService:
         )
 
         with self.lock:
-            results = self.reranker_for(mode).rerank_batch(
+            results = self.reranker_for(names).rerank_batch(
                 [request],
                 rank_start=0,
                 rank_end=depth,
@@ -328,11 +342,11 @@ class RerankService:
             )
             check = None
             if self.args.kind == "setwise":
-                check = self._setwise_check(mode, request, results[0])
+                check = self._setwise_check(names, request, results[0])
                 if self.args.log_requests:
-                    self._log_setwise(payload, mode, query_text, fields, request, results[0], top_k, check)
+                    self._log_setwise(payload, names, query_text, fields, request, results[0], top_k, check)
             elif self.args.log_requests:
-                self._log_request(payload, mode, query_text, fields, request, results[0], top_k)
+                self._log_request(payload, names, query_text, fields, request, results[0], top_k)
 
         result = results[0]
         # rank_llm swallows per-call inference errors (it logs, then returns
@@ -378,8 +392,7 @@ class RerankService:
                 "calls": len(result.invocations_history or []),
             },
             "depth": depth,
-            "context_mode": mode,
-            "context_fields": sorted(k for k, v in fields.items() if str(v).strip()),
+            "extra_fields": sorted(names),
         }
 
 
@@ -429,11 +442,12 @@ def main() -> None:
     ap.add_argument("--kind", choices=["pointwise", "setwise"], required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--vllm-url", required=True)
-    # One template per context mode; the mode is chosen per request.
-    ap.add_argument("--template", default=None, help="template for the no-context mode")
-    ap.add_argument("--template-reasoning", default=None)
-    ap.add_argument("--template-global-query", default=None)
-    ap.add_argument("--template-full", default=None)
+    ap.add_argument(
+        "--template", action="append", default=[], metavar="PATH",
+        help="a rank_llm prompt template (repeatable). A request goes to the template whose `extra_fields` "
+             "are exactly the fields it carries (after --field-map); one without context to a template that "
+             "declares none, else rank_llm's stock template",
+    )
     ap.add_argument(
         "--field-map", action="append", default=[], metavar="SRC=DST",
         help="rename a context field for the template, e.g. reasoning=query_intent",
@@ -468,26 +482,26 @@ def main() -> None:
     args = ap.parse_args()
     if bool(args.positive_token) != bool(args.negative_token):
         ap.error("--positive-token and --negative-token must be given together")
-    if not QUERY_TAKES_EXTRA_FIELDS and (args.template_reasoning or args.template_global_query or args.template_full):
-        ap.error("--template-reasoning/--template-global-query/--template-full need a rank_llm whose "
-                 "Query has `extra_fields`; this one has none")
+    try:
+        templates = templates_by_fields(args.template)
+    except (OSError, ValueError, yaml.YAMLError) as err:
+        ap.error(f"--template: {err}")
+    if not QUERY_TAKES_EXTRA_FIELDS and any(templates):
+        ap.error("templates that declare extra_fields need a rank_llm whose Query has `extra_fields`; "
+                 "this one has none")
 
     args.field_map = dict(kv.split("=", 1) for kv in args.field_map)
     args.field_max_tokens = {k: int(v) for k, v in (kv.split("=", 1) for kv in args.field_max_tokens)}
     if args.max_passage_tokens:
         args.max_passage_words = 100000  # the token cap decides
-    args.templates = {
-        "none": args.template,
-        "reasoning": args.template_reasoning,
-        "global_query": args.template_global_query,
-        "full": args.template_full,
-    }
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     # Provenance: the complete effective configuration, and the rank_llm build.
     import rank_llm
     logger.info("config %s", json.dumps({k: v for k, v in vars(args).items()}, default=str, sort_keys=True))
     logger.info("rank_llm from %s", rank_llm.__file__)
-    service = RerankService(args)
+    for names, path in templates.items():
+        logger.info("template %s serves extra_fields %s", path, sorted(names))
+    service = RerankService(args, templates)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(service))
     logger.info("rerank worker ready kind=%s model=%s on %s:%d",
                 args.kind, args.model, args.host, args.port)

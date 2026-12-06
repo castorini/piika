@@ -35,6 +35,7 @@ import {
 } from "../pi-search/agent_prompt";
 import type { PiSearchToolInterface } from "../pi-search/extension";
 import {
+  isRerankCliFlag,
   pickRerankCliFlags,
   resolvePiSearchRerankConfig,
   type PiSearchRerankConfig,
@@ -402,6 +403,8 @@ function parseArgs(argv: string[]) {
     rankedListDepth: process.env.RANKED_LIST_DEPTH?.trim() || String(DEFAULT_RANKED_LIST_DEPTH),
     rankedListCount: process.env.RANKED_LIST_COUNT?.trim() || "",
   };
+  // Rerank flags are collected apart: --rerank-extra-field may be repeated.
+  const rerankArgs: Record<string, string[]> = {};
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -424,7 +427,8 @@ function parseArgs(argv: string[]) {
     if (!value || value.startsWith("--")) {
       throw new Error(`Missing value for --${rawKey}`);
     }
-    out[key] = value;
+    if (isRerankCliFlag(key)) (rerankArgs[key] ??= []).push(value);
+    else out[key] = value;
     i += 1;
   }
 
@@ -460,7 +464,7 @@ function parseArgs(argv: string[]) {
   const outputModes = parsePiSearchOutputModes(out.outputMode);
   const toolInterface = parsePiSearchToolInterface(out.toolInterface);
   // Opt-in: null unless --rerank-worker-url (or PI_SEARCH_RERANK_CONFIG) is set.
-  const rerankConfig = resolvePiSearchRerankConfig(pickRerankCliFlags(out), process.env);
+  const rerankConfig = resolvePiSearchRerankConfig(pickRerankCliFlags(rerankArgs), process.env);
   if (rerankConfig && toolInterface !== "pyserini-rest-2tool") {
     throw new Error(
       `Reranking needs --toolInterface pyserini-rest-2tool; this run uses ${toolInterface}`,

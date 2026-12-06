@@ -40,7 +40,7 @@ Worker flags that shape what the model sees:
 | Flag                                                           | Meaning                                                                                                                                                                                                                              |
 | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `--kind pointwise\|setwise`                                    | rank_llm pointwise vLLM coordinator, or the listwise one with sliding windows                                                                                                                                                        |
-| `--template`, `--template-<mode>`                              | prompt template per context mode (`global-query`, `reasoning`, `full`); the mode is chosen per request from the fields actually sent                                                                                                 |
+| `--template PATH` (repeatable)                                 | a rank_llm prompt template; each request goes to the template whose `extra_fields` are exactly the fields it carries (see [Context](#context))                                                                                       |
 | `--field-map SRC=DST`                                          | rename a context field for the template, e.g. `reasoning=query_intent`                                                                                                                                                               |
 | `--field-max-tokens FIELD=N`                                   | cap a field at N tokens of the served model's tokenizer, head kept (`query` caps the search query)                                                                                                                                   |
 | `--context-size`, `--batch-size`                               | rank_llm context window and batch size                                                                                                                                                                                               |
@@ -51,11 +51,11 @@ Worker flags that shape what the model sees:
 | `--log-requests FILE`, `--log-prompts none\|first\|all`        | one JSONL line per request: candidates, scores or windows, returned docids, prompts                                                                                                                                                  |
 
 rank_llm requirements: `--positive-token` / `--negative-token` need a rank_llm whose `PointwiseVLLM`
-takes `positive_tokens` / `negative_tokens` (castorini/rank_llm#487). Context modes other than
-`none` also need a rank_llm whose `Query` carries named context fields (`Query.extra_fields`,
-castorini/rank_llm#493) and templates that render them; with a rank_llm without them the worker
-refuses the `--template-<mode>` flags at startup, and a request carrying context fails instead of
-being reranked without it. Selector templates (below) need castorini/rank_llm#511. All three are
+takes `positive_tokens` / `negative_tokens` (castorini/rank_llm#487). Extra fields need a
+rank_llm whose `Query` carries them (`Query.extra_fields`, castorini/rank_llm#493) and templates
+that render them; with a rank_llm without them the worker refuses templates that declare
+`extra_fields` at startup, and a request carrying context fails instead of being reranked
+without it. Selector templates (below) need castorini/rank_llm#511. All three are
 merged into rank_llm `main` after the 0.26.0 release, so install rank_llm from `main` until a release
 includes them.
 
@@ -74,35 +74,52 @@ marks such responses `selection: true`, and the tool result records `details.rer
 ```bash
 npm run run:benchmark:query-set -- --benchmark <id> --query-set <set> \
   --tool-interface pyserini-rest-2tool \
-  --rerank-worker-url http://127.0.0.1:8200 --rerank-context-mode full --rerank-depth 100
+  --rerank-worker-url http://127.0.0.1:8200 --rerank-depth 100 \
+  --rerank-extra-field global_query --rerank-extra-field reasoning
 ```
 
 `src/orchestration/run_pi_benchmark.ts` takes the same flags (camelCase also works, e.g.
 `--rerankWorkerUrl`).
 
-| Flag                                | Default              | Meaning                                                                          |
-| ----------------------------------- | -------------------- | -------------------------------------------------------------------------------- |
-| `--rerank-worker-url <url>`         | unset = no reranking | the worker; setting it turns reranking on                                        |
-| `--rerank-context-mode <mode>`      | `none`               | most context the worker may receive: `none`, `global_query`, `reasoning`, `full` |
-| `--rerank-depth <n>`                | 100                  | first-stage candidates handed to the worker                                      |
-| `--rerank-max-trace-chars <n>`      | 2048                 | characters of reasoning trace forwarded, head kept, cut on a word boundary       |
-| `--rerank-timeout-ms <ms>`          | 300000               | per-attempt timeout                                                              |
-| `--rerank-retry-attempts <n>`       | 4                    | attempts before the search call fails                                            |
-| `--rerank-retry-base-delay-ms <ms>` | 1000                 | first retry delay, doubled per retry, with jitter                                |
+| Flag                                | Default              | Meaning                                                                        |
+| ----------------------------------- | -------------------- | ------------------------------------------------------------------------------ |
+| `--rerank-worker-url <url>`         | unset = no reranking | the worker; setting it turns reranking on                                      |
+| `--rerank-extra-field <name>`       | unset = query only   | context the worker may receive: `global_query` or `reasoning`; repeat for both |
+| `--rerank-depth <n>`                | 100                  | first-stage candidates handed to the worker                                    |
+| `--rerank-max-trace-chars <n>`      | 2048                 | characters of reasoning trace forwarded, head kept, cut on a word boundary     |
+| `--rerank-timeout-ms <ms>`          | 300000               | per-attempt timeout                                                            |
+| `--rerank-retry-attempts <n>`       | 4                    | attempts before the search call fails                                          |
+| `--rerank-retry-base-delay-ms <ms>` | 1000                 | first retry delay, doubled per retry, with jitter                              |
 
 The shared and sharded launchers do not take these flags; set `PI_SEARCH_RERANK_CONFIG` to the
-same settings as JSON instead (`{"workerUrl": "...", "contextMode": "full", "depth": 100}`).
+same settings as JSON instead (`{"workerUrl": "...", "extraFields": ["global_query", "reasoning"], "depth": 100}`).
 Flags and the variable are alternatives; setting both is an error.
 
 ## Context
 
+Context reaches the reranker as rank_llm extra fields: named values on the query
+(`Query.extra_fields`) that a prompt template renders after declaring their names under its own
+`extra_fields` key. `--rerank-extra-field` names a field the worker may receive; repeat it for
+both:
+
 - `global_query`: the benchmark question that opened the session.
 - `reasoning`: the thinking blocks of the assistant message that issued this search call,
   captured when pi fires `tool_call` (the one moment the query and its reasoning are both known).
-- `full`: both.
 
-A field is sent only when the run allows it and the agent produced it; the worker picks the
-template for the fields it actually received, so a prompt never announces an empty field.
+Without the flag the worker receives the query alone. A field is sent only when the run allows it
+and the agent produced it. The worker renames fields with `--field-map` (e.g.
+`reasoning=query_intent` for a template that calls the trace `query_intent`), then sends each
+request to the `--template` that declares exactly the fields it carries, and a request without
+any to a template that declares none (rank_llm's stock template when none is given). A prompt
+therefore never announces an empty field, and a request whose fields no template declares fails.
+
+```bash
+# a context-aware pointwise reranker: one template per combination of fields it may receive
+python scripts/rank_llm_rerank_worker.py --port 8200 --kind pointwise \
+  --model <model> --vllm-url http://127.0.0.1:8000/v1 \
+  --template <no_context.yaml> --template <reasoning.yaml> \
+  --template <global_query.yaml> --template <global_query_and_reasoning.yaml>
+```
 
 ## Failures and records
 
@@ -112,5 +129,5 @@ first-stage pool, the search call fails with a `PiSearchRerankError`; it never f
 first-stage order.
 
 Each reranked search records `details.firstStageK` and `details.rerank` (`applied`, `depth`,
-`contextFields`, `elapsedMs`, and the worker's token `usage`) in the tool result, and
+`extraFields`, `elapsedMs`, and the worker's token `usage`) in the tool result, and
 `run_setup.json` records the rerank config.

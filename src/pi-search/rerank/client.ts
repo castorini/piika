@@ -10,11 +10,7 @@
  * continuing on first-stage order: every search that returns results was
  * actually reranked.
  */
-import {
-  RERANK_DEFAULTS,
-  type PiSearchRerankConfig,
-  type PiSearchRerankContextMode,
-} from "./config";
+import { RERANK_DEFAULTS, type PiSearchRerankConfig, type RerankExtraField } from "./config";
 
 const RERANK_MAX_DELAY_MS = 15_000;
 
@@ -36,7 +32,8 @@ export type RerankResult = {
    */
   selection: boolean;
   usage: { promptTokens: number; completionTokens: number; calls: number };
-  contextFields: string[];
+  /** Names of the extra fields the worker rendered, as the template knows them. */
+  extraFields: string[];
   depth: number;
   failed: boolean;
   elapsedMs: number;
@@ -45,32 +42,33 @@ export type RerankResult = {
 export type AgentContext = { globalQuery?: string; reasoning?: string };
 
 /**
- * Context fields this run is permitted to send.
+ * The extra fields (rank_llm `Query.extra_fields`) this call sends.
  *
- * Never more than the configured mode, and per call less when the agent did not
- * produce the field. The reranker prompt announces which fields are present, so
+ * Never more than the run allows, and per call fewer when the agent did not
+ * produce a field. The reranker prompt announces which fields are present, so
  * sending an empty one would contradict the instruction the model was trained
- * against; omitting it selects the matching lower mode instead.
+ * against; leaving it out lets the worker pick the template for the fields
+ * actually sent.
  */
-export function selectContextFields(
-  mode: PiSearchRerankContextMode,
+export function selectExtraFields(
+  allowed: readonly RerankExtraField[],
   context: AgentContext,
 ): Record<string, string> {
+  const values: Record<RerankExtraField, string | undefined> = {
+    global_query: context.globalQuery?.trim(),
+    reasoning: context.reasoning?.trim(),
+  };
   const fields: Record<string, string> = {};
-  const globalQuery = context.globalQuery?.trim();
-  const reasoning = context.reasoning?.trim();
-  if ((mode === "global_query" || mode === "full") && globalQuery) {
-    fields.global_query = globalQuery;
-  }
-  if ((mode === "reasoning" || mode === "full") && reasoning) {
-    fields.reasoning = reasoning;
+  for (const name of allowed) {
+    const value = values[name];
+    if (value) fields[name] = value;
   }
   return fields;
 }
 
 export class RerankWorkerClient {
   private readonly workerUrl: string;
-  private readonly contextMode: PiSearchRerankContextMode;
+  private readonly extraFields: readonly RerankExtraField[];
   private readonly depth: number;
   private readonly timeoutMs: number;
   private readonly retryAttempts: number;
@@ -78,7 +76,7 @@ export class RerankWorkerClient {
 
   constructor(config: PiSearchRerankConfig) {
     this.workerUrl = config.workerUrl.replace(/\/+$/, "");
-    this.contextMode = config.contextMode ?? "none";
+    this.extraFields = config.extraFields ?? [];
     this.depth = config.depth ?? RERANK_DEFAULTS.depth;
     this.timeoutMs = config.timeoutMs ?? RERANK_DEFAULTS.timeoutMs;
     this.retryAttempts = config.retryAttempts ?? RERANK_DEFAULTS.retryAttempts;
@@ -102,7 +100,7 @@ export class RerankWorkerClient {
       docids: candidates.slice(0, topK).map((candidate) => candidate.docid),
       selection: false,
       usage: { promptTokens: 0, completionTokens: 0, calls: 0 },
-      contextFields: [],
+      extraFields: [],
       depth: Math.min(this.depth, candidates.length),
       failed: true,
       elapsedMs: performance.now() - startedAt,
@@ -113,7 +111,7 @@ export class RerankWorkerClient {
     const body = {
       qid,
       query,
-      extra_fields: selectContextFields(this.contextMode, context),
+      extra_fields: selectExtraFields(this.extraFields, context),
       candidates: candidates.slice(0, this.depth),
       depth: Math.min(this.depth, candidates.length),
       top_k: topK,
@@ -169,7 +167,7 @@ export class RerankWorkerClient {
         docids?: unknown;
         selection?: unknown;
         usage?: { prompt_tokens?: number; completion_tokens?: number; calls?: number };
-        context_fields?: unknown;
+        extra_fields?: unknown;
         depth?: number;
       };
       const docids = Array.isArray(parsed.docids)
@@ -187,8 +185,8 @@ export class RerankWorkerClient {
           completionTokens: parsed.usage?.completion_tokens ?? 0,
           calls: parsed.usage?.calls ?? 0,
         },
-        contextFields: Array.isArray(parsed.context_fields)
-          ? parsed.context_fields.filter((f): f is string => typeof f === "string")
+        extraFields: Array.isArray(parsed.extra_fields)
+          ? parsed.extra_fields.filter((f): f is string => typeof f === "string")
           : [],
         depth: parsed.depth ?? (body.depth as number),
         failed: false,

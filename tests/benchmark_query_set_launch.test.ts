@@ -139,13 +139,21 @@ void test("rerank flags are forwarded to run_pi_benchmark only when given", () =
   const reranked = resolveBenchmarkQuerySetLaunchPlan({
     benchmarkId: "benchmark-template",
     querySetId: "test",
-    rerankFlags: { rerankWorkerUrl: "http://127.0.0.1:8200", rerankDepth: "50" },
+    rerankFlags: {
+      rerankWorkerUrl: ["http://127.0.0.1:8200"],
+      rerankExtraField: ["global_query", "reasoning"],
+      rerankDepth: ["50"],
+    },
   });
   const command = buildRunPiBenchmarkCommand(reranked);
   const at = command.indexOf("--rerankWorkerUrl");
-  assert.deepEqual(command.slice(at, at + 4), [
+  assert.deepEqual(command.slice(at, at + 8), [
     "--rerankWorkerUrl",
     "http://127.0.0.1:8200",
+    "--rerankExtraField",
+    "global_query",
+    "--rerankExtraField",
+    "reasoning",
     "--rerankDepth",
     "50",
   ]);
