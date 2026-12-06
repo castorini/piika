@@ -45,16 +45,29 @@ Worker flags that shape what the model sees:
 | `--field-max-tokens FIELD=N`                                   | cap a field at N tokens of the served model's tokenizer, head kept (`query` caps the search query)                                                                                                                                   |
 | `--context-size`, `--batch-size`                               | rank_llm context window and batch size                                                                                                                                                                                               |
 | `--max-passage-words`, `--max-passage-tokens`                  | passage caps                                                                                                                                                                                                                         |
-| `--window-size`, `--stride`                                    | setwise windows                                                                                                                                                                                                                      |
+| `--window-size`, `--stride`                                    | setwise windows (a selector template does not use `--stride`; see below)                                                                                                                                                             |
 | `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--thinking` | setwise sampling                                                                                                                                                                                                                     |
 | `--positive-token`, `--negative-token`                         | pointwise answer tokens, repeatable (e.g. `yes` / `no`, or `true` / `false`); the score is the probability of a positive token over that of any answer token. Unset: the template's `output_tokens`, else rank_llm's yes/no defaults |
 | `--log-requests FILE`, `--log-prompts none\|first\|all`        | one JSONL line per request: candidates, scores or windows, returned docids, prompts                                                                                                                                                  |
 
 rank_llm requirements: `--positive-token` / `--negative-token` need a rank_llm whose `PointwiseVLLM`
-takes `positive_tokens` / `negative_tokens` (castorini/rank_llm#487, merged). Context modes other
-than `none` also need a rank_llm whose `Query` carries named context fields (`Query.extra_fields`) and
-templates that render them; with a rank_llm without them the worker refuses the `--template-<mode>`
-flags at startup, and a request carrying context fails instead of being reranked without it.
+takes `positive_tokens` / `negative_tokens` (castorini/rank_llm#487). Context modes other than
+`none` also need a rank_llm whose `Query` carries named context fields (`Query.extra_fields`,
+castorini/rank_llm#493) and templates that render them; with a rank_llm without them the worker
+refuses the `--template-<mode>` flags at startup, and a request carrying context fails instead of
+being reranked without it. Selector templates (below) need castorini/rank_llm#511. All three are
+merged into rank_llm `main` after the 0.26.0 release, so install rank_llm from `main` until a release
+includes them.
+
+### Selector templates
+
+A setwise template with `subset_selection: true` (e.g. rank_llm's RubricRanker templates) selects
+documents instead of ranking every candidate. rank_llm carries each window's selection into the
+next window (the step is the number of candidates the window dropped, so `--stride` is not used)
+and returns only the last window's selection. The agent then sees what the reranker selected, in
+its order: fewer than `k` hits when it selected fewer, and no hits when it selected none. The worker
+marks such responses `selection: true`, and the tool result records `details.rerank.selection` and
+`details.rerank.selected` (hits shown).
 
 ## 2. Run piika against it
 
@@ -93,9 +106,10 @@ template for the fields it actually received, so a prompt never announces an emp
 
 ## Failures and records
 
-A failed worker call is retried with exponential backoff. If it still fails, or the worker's
-ranking does not fill the `k` visible slots, the search call fails with a `PiSearchRerankError`;
-it never falls back to first-stage order.
+A failed worker call is retried with exponential backoff. If it still fails, or a ranking (not a
+selection) does not fill the `k` visible slots, or a selection names a document outside the
+first-stage pool, the search call fails with a `PiSearchRerankError`; it never falls back to
+first-stage order.
 
 Each reranked search records `details.firstStageK` and `details.rerank` (`applied`, `depth`,
 `contextFields`, `elapsedMs`, and the worker's token `usage`) in the tool result, and

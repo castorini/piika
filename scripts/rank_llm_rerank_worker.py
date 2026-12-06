@@ -26,6 +26,12 @@ Context modes (global_query, reasoning, full) need a rank_llm build whose
 Query carries extra named values (Query.extra_fields) and whose prompt templates
 can render them; pass one template per mode (--template-<mode>). The no-context
 mode works with the stock pointwise template.
+
+Selector templates (rank_llm's `subset_selection: true`, e.g. RubricRanker)
+select documents instead of ranking every candidate, and rank_llm returns only
+the last window's selection: fewer than top_k docids, or none. The response
+then carries `selection: true`, and the harness shows the selection as it is
+instead of treating a short list as a failed rerank.
 """
 from __future__ import annotations
 
@@ -253,6 +259,7 @@ class RerankService:
                  **({"text": c.doc.get("contents") or ""} if self.args.log_candidate_text else {})}
                 for i, c in enumerate(request.candidates)
             ],
+            "selection": self._is_selection(result),
             "windows": check["windows"],
             "passages_cut": check["passages_cut"],
             "invalid_outputs": check["invalid_outputs"],
@@ -266,6 +273,12 @@ class RerankService:
             rec["prompts"] = [inv.prompt for inv in invs]
         with open(self.args.log_requests, "a") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    @staticmethod
+    def _is_selection(result) -> bool:
+        """Whether rank_llm ran a selector template: it marks every such call with
+        subset_selection (rank_llm releases before selectors lack the field)."""
+        return any(getattr(inv, "subset_selection", False) for inv in result.invocations_history or [])
 
     def rerank(self, payload: dict) -> dict:
         query_text = payload["query"]
@@ -352,6 +365,8 @@ class RerankService:
             "invalid_outputs": check["invalid_outputs"]}}
         return {
             **extra,
+            # A selection may hold fewer than top_k docids, or none (see the module docstring).
+            "selection": self._is_selection(result),
             "docids": [str(c.docid) for c in result.candidates[:top_k]],
             "scores": [
                 float(c.score) if c.score is not None else 0.0
@@ -437,7 +452,9 @@ def main() -> None:
     ap.add_argument("--log-candidate-text", action="store_true",
                     help="setwise, with --log-requests: also log every candidate's text as received (smoke checks)")
     ap.add_argument("--window-size", type=int, default=20, help="setwise: candidates per window")
-    ap.add_argument("--stride", type=int, default=10, help="setwise: window step")
+    ap.add_argument("--stride", type=int, default=10,
+                    help="setwise: window step (a selector template does not use it: each window keeps its "
+                         "selection and takes in window-size minus that many new candidates)")
     ap.add_argument("--positive-token", action="append", default=[], metavar="TOKEN",
                     help="pointwise: a token that answers 'relevant', e.g. yes or true (repeatable; "
                          "with --negative-token). Unset: the template's output_tokens, else rank_llm's yes/no")

@@ -272,10 +272,12 @@ type DirectSearchHit = SearchBackendSearchHit;
 
 /**
  * The first-stage pool in the rerank worker's order, cut to `limit`, with the
- * rerank details recorded on the tool result. The worker must rank the
+ * rerank details recorded on the tool result. A ranking worker must rank the
  * candidates it was given: a list that does not fill the visible slots is a
  * reranker failure like any other, so it throws rather than showing
- * first-stage order or fewer hits.
+ * first-stage order or fewer hits. A selector worker (`selection`) returns only
+ * what it selected, so its list is shown as it is, even when shorter than
+ * `limit` or empty; every docid in it must still come from the pool.
  */
 async function rerankDirectSearchHits(
   rerankClient: RerankWorkerClient,
@@ -299,17 +301,27 @@ async function rerankDirectSearchHits(
   const reordered = outcome.docids
     .map((docid) => byDocid.get(docid))
     .filter((hit): hit is DirectSearchHit => Boolean(hit));
-  const expected = Math.min(limit, pool.length);
-  if (reordered.length < expected) {
-    throw new PiSearchRerankError(
-      `rerank worker returned ${reordered.length} resolvable docids for ${expected} result slots`,
-    );
+  if (outcome.selection) {
+    if (reordered.length < outcome.docids.length) {
+      throw new PiSearchRerankError(
+        `rerank worker selected ${outcome.docids.length - reordered.length} docids that are not in the first-stage pool`,
+      );
+    }
+  } else {
+    const expected = Math.min(limit, pool.length);
+    if (reordered.length < expected) {
+      throw new PiSearchRerankError(
+        `rerank worker returned ${reordered.length} resolvable docids for ${expected} result slots`,
+      );
+    }
   }
+  const hits = reordered.slice(0, limit);
   return {
-    hits: reordered.slice(0, limit),
+    hits,
     details: {
       applied: !outcome.failed,
       failed: outcome.failed,
+      ...(outcome.selection ? { selection: true, selected: hits.length } : {}),
       depth: outcome.depth,
       contextFields: outcome.contextFields,
       elapsedMs: Number(outcome.elapsedMs.toFixed(1)),

@@ -260,6 +260,7 @@ void test("mock adapter can power continuable read_document semantics through th
 function fakeRerankClient(
   docids: (requested: string[]) => string[],
   seen: Record<string, unknown>[],
+  selection = false,
 ) {
   return {
     configuredDepth: 100,
@@ -273,6 +274,7 @@ function fakeRerankClient(
       seen.push({ qid, query, topK, context, candidates: candidates.map((c) => c.docid) });
       return {
         docids: docids(candidates.map((c) => c.docid)),
+        selection,
         usage: { promptTokens: 10, completionTokens: 2, calls: 2 },
         contextFields: ["global_query", "reasoning"],
         depth: candidates.length,
@@ -339,5 +341,58 @@ void test("direct search without a reranker asks the first stage for k and recor
   assert.equal(result.details.retrievedDocids.length, 1);
   assert.ok(!("rerank" in result.details));
   assert.ok(!("firstStageK" in result.details));
+  cleanup();
+});
+
+void test("direct search shows a selector's selection as it is, even below k", async () => {
+  const { deps, cleanup } = createRuntimeDeps();
+  const result = await executeDirectSearchTool(
+    { reason: "rerank", query: "analytical engine", hits: 2 },
+    undefined,
+    { cwd: "." },
+    { ...deps, rerankClient: fakeRerankClient(() => ["doc-2"], [], true) as never },
+    "call-4",
+  );
+  assert.deepEqual(result.details.retrievedDocids, ["doc-2"]);
+  assert.equal(result.details.k, 2);
+  assert.equal(result.details.returnedRankEnd, 1);
+  const rerank = result.details.rerank as { selection?: boolean; selected?: number };
+  assert.equal(rerank.selection, true);
+  assert.equal(rerank.selected, 1);
+  cleanup();
+});
+
+void test("direct search shows no hits when a selector selects nothing", async () => {
+  const { deps, cleanup } = createRuntimeDeps();
+  const result = await executeDirectSearchTool(
+    { reason: "rerank", query: "analytical engine", hits: 2 },
+    undefined,
+    { cwd: "." },
+    { ...deps, rerankClient: fakeRerankClient(() => [], [], true) as never },
+    "call-5",
+  );
+  assert.deepEqual(result.details.retrievedDocids, []);
+  assert.equal((result.details.rerank as { selected?: number }).selected, 0);
+  assert.match(result.content[0].text, /^No hits returned\./);
+  cleanup();
+});
+
+void test("direct search fails the rerank when a selector names a docid outside the pool", async () => {
+  const { deps, cleanup } = createRuntimeDeps();
+  await assert.rejects(
+    executeDirectSearchTool(
+      { reason: "rerank", query: "analytical engine", hits: 2 },
+      undefined,
+      { cwd: "." },
+      {
+        ...deps,
+        rerankClient: fakeRerankClient(() => ["doc-1", "unknown-doc"], [], true) as never,
+      },
+      "call-6",
+    ),
+    (error: Error) =>
+      error.name === "PiSearchRerankError" &&
+      /1 docids that are not in the first-stage pool/.test(error.message),
+  );
   cleanup();
 });

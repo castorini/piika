@@ -131,3 +131,44 @@ void test("depth caps what is sent to the worker", async () => {
     },
   );
 });
+
+void test("a selector may return fewer docids than requested, or none", async () => {
+  let requests = 0;
+  await withWorker(
+    () => {
+      requests += 1;
+      return { payload: { docids: [], selection: true, usage: { calls: 3 } } };
+    },
+    async (url) => {
+      const client = new RerankWorkerClient({ workerUrl: url, depth: 100, retryBaseDelayMs: 5 });
+      const out = await client.rerank("q1", "q", CANDIDATES, 2, {});
+      assert.deepEqual(out.docids, []);
+      assert.equal(out.selection, true);
+      assert.equal(out.failed, false);
+      assert.equal(requests, 1, "an empty selection is an answer, not a failure to retry");
+    },
+  );
+});
+
+void test("an empty list from a ranking worker is a failure", async () => {
+  let requests = 0;
+  await withWorker(
+    () => {
+      requests += 1;
+      return { payload: { docids: [], usage: {} } };
+    },
+    async (url) => {
+      const client = new RerankWorkerClient({
+        workerUrl: url,
+        depth: 100,
+        retryAttempts: 2,
+        retryBaseDelayMs: 5,
+      });
+      await assert.rejects(
+        client.rerank("q1", "q", CANDIDATES, 2, {}),
+        (error: unknown) => error instanceof PiSearchRerankError && /no docids/.test(error.message),
+      );
+      assert.equal(requests, 2);
+    },
+  );
+});

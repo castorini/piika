@@ -30,6 +30,11 @@ export type RerankInputCandidate = { docid: string; score?: number; text: string
 
 export type RerankResult = {
   docids: string[];
+  /**
+   * The worker ran a selector (rank_llm `subset_selection`): `docids` is what it
+   * selected, possibly fewer than requested or none, rather than a full ranking.
+   */
+  selection: boolean;
   usage: { promptTokens: number; completionTokens: number; calls: number };
   contextFields: string[];
   depth: number;
@@ -95,6 +100,7 @@ export class RerankWorkerClient {
     const startedAt = performance.now();
     const fallback = (): RerankResult => ({
       docids: candidates.slice(0, topK).map((candidate) => candidate.docid),
+      selection: false,
       usage: { promptTokens: 0, completionTokens: 0, calls: 0 },
       contextFields: [],
       depth: Math.min(this.depth, candidates.length),
@@ -161,6 +167,7 @@ export class RerankWorkerClient {
       }
       const parsed = (await response.json()) as {
         docids?: unknown;
+        selection?: unknown;
         usage?: { prompt_tokens?: number; completion_tokens?: number; calls?: number };
         context_fields?: unknown;
         depth?: number;
@@ -168,10 +175,13 @@ export class RerankWorkerClient {
       const docids = Array.isArray(parsed.docids)
         ? parsed.docids.filter((id): id is string => typeof id === "string")
         : [];
-      if (docids.length === 0) throw new Error("worker returned no docids");
+      // An empty list is a valid answer only from a selector that selected nothing.
+      const selection = parsed.selection === true;
+      if (docids.length === 0 && !selection) throw new Error("worker returned no docids");
 
       return {
         docids,
+        selection,
         usage: {
           promptTokens: parsed.usage?.prompt_tokens ?? 0,
           completionTokens: parsed.usage?.completion_tokens ?? 0,
